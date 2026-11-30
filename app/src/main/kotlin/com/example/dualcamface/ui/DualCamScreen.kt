@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Memory
@@ -73,6 +74,7 @@ fun DualCamScreen(
   uiState: DualCamUiState,
   onRequestPermission: () -> Unit,
   onSelectResolution: (ResolutionPreset) -> Unit,
+  onToggleIrEcoMode: () -> Unit,
   onToggleRequireIrLiveness: () -> Unit,
   onSwapRoles: () -> Unit,
   onToggleLandmarks: () -> Unit,
@@ -112,6 +114,7 @@ fun DualCamScreen(
       TopControlBar(
         uiState = uiState,
         onSelectResolution = onSelectResolution,
+        onToggleIrEcoMode = onToggleIrEcoMode,
         onToggleRequireIrLiveness = onToggleRequireIrLiveness,
         onSwapRoles = onSwapRoles,
         onToggleLandmarks = onToggleLandmarks,
@@ -217,6 +220,7 @@ fun DualCamScreen(
 private fun TopControlBar(
   uiState: DualCamUiState,
   onSelectResolution: (ResolutionPreset) -> Unit,
+  onToggleIrEcoMode: () -> Unit,
   onToggleRequireIrLiveness: () -> Unit,
   onSwapRoles: () -> Unit,
   onToggleLandmarks: () -> Unit,
@@ -328,6 +332,13 @@ private fun TopControlBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        ControlChip(
+          label = if (uiState.irEcoMode) "IR Eco (Cool)" else "IR Always On",
+          selected = uiState.irEcoMode,
+          icon = Icons.Rounded.Eco,
+          onClick = onToggleIrEcoMode,
+        )
+
         ControlChip(
           label = if (uiState.requireIrLiveness) "IR Guard ON" else "IR Guard OFF",
           selected = uiState.requireIrLiveness,

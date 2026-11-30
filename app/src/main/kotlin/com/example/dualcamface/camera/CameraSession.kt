@@ -57,6 +57,8 @@ class CameraSession(
   companion object {
     private const val TAG = "DualCamSession"
     private const val MAX_IMAGES = 2
+    private const val MAX_CONSECUTIVE_RETRIES = 3
+    private val FALLBACK_SIZE = Size(320, 240)
   }
 
   private val lock = Any()
@@ -70,9 +72,14 @@ class CameraSession(
   private var attachedSurfaceTexture: SurfaceTexture? = null
 
   private var preferredSize: Size = Size(640, 480)
+  private var preferLowFps: Boolean = true
   private var activeSize: Size = Size(640, 480)
   private var sensorOrientation: Int = 0
   private var isStarted: Boolean = false
+  private var lastStatus: CameraStatus = CameraStatus.IDLE
+  private var consecutiveFailures: Int = 0
+  private var lastErrorTimestampMs: Long = 0L
+  private var useFallbackSize: Boolean = false
 
   private val isProcessingFrame = AtomicBoolean(false)
   private var nv21Buffer: ByteArray = ByteArray(0)
@@ -81,15 +88,60 @@ class CameraSession(
   private var fpsFrameCount = 0
   private var fpsWindowStartMs = 0L
 
+  private val autoRetryRunnable = Runnable {
+    val shouldRetry = synchronized(lock) {
+      isStarted && attachedSurfaceTexture != null && cameraDevice == null
+    }
+    if (shouldRetry) {
+      Log.i(TAG, "Auto-retrying camera $cameraId (attempt $consecutiveFailures, fallback=$useFallbackSize)")
+      openIfReady()
+    }
+  }
+
   fun setPreferredSize(size: Size) {
     val shouldRestart: Boolean
     synchronized(lock) {
-      if (preferredSize == size) return
+      if (preferredSize == size && !useFallbackSize) return
       preferredSize = size
-      shouldRestart = isStarted && attachedSurfaceTexture != null
+      useFallbackSize = false
+      shouldRestart = isStarted && attachedSurfaceTexture != null && cameraDevice != null
     }
     if (shouldRestart) {
       restartSession()
+    }
+  }
+
+  fun setPreferLowFps(lowFps: Boolean) {
+    val shouldRestart: Boolean
+    synchronized(lock) {
+      if (preferLowFps == lowFps) return
+      preferLowFps = lowFps
+      shouldRestart = isStarted && attachedSurfaceTexture != null && cameraDevice != null
+    }
+    if (shouldRestart) {
+      restartSession()
+    }
+  }
+
+  fun isStreamingOrOpening(): Boolean = synchronized(lock) {
+    isStarted && (lastStatus == CameraStatus.STREAMING || lastStatus == CameraStatus.OPENING)
+  }
+
+  fun isInErrorOrDisconnected(): Boolean = synchronized(lock) {
+    lastStatus == CameraStatus.ERROR || lastStatus == CameraStatus.DISCONNECTED
+  }
+
+  fun onCameraBecameAvailable() {
+    val shouldRecover = synchronized(lock) {
+      val sinceLastError = SystemClock.elapsedRealtime() - lastErrorTimestampMs
+      // Ignore immediate self-triggered onCameraAvailable right after our own close-on-error!
+      isStarted && attachedSurfaceTexture != null && cameraDevice == null &&
+        sinceLastError > 3000L && consecutiveFailures < MAX_CONSECUTIVE_RETRIES
+    }
+    if (shouldRecover) {
+      Log.i(TAG, "Camera $cameraId re-plugged / became available; scheduling recovery")
+      handler?.removeCallbacks(autoRetryRunnable)
+      handler?.postDelayed(autoRetryRunnable, 1200L)
     }
   }
 
@@ -124,17 +176,58 @@ class CameraSession(
   fun stop() {
     synchronized(lock) {
       isStarted = false
+      lastStatus = CameraStatus.IDLE
     }
+    handler?.removeCallbacks(autoRetryRunnable)
     closeCameraResourcesOnly()
     stopBackgroundThread()
     onStatusChanged(CameraStatus.IDLE, null, activeSize)
   }
 
+  private fun notifyStatus(status: CameraStatus, message: String?, size: Size) {
+    synchronized(lock) {
+      lastStatus = status
+    }
+    onStatusChanged(status, message, size)
+  }
+
+  private fun scheduleAutoRetry(fallbackToSmallSize: Boolean = false) {
+    val h: Handler?
+    val attempt: Int
+    synchronized(lock) {
+      lastErrorTimestampMs = SystemClock.elapsedRealtime()
+      consecutiveFailures++
+      attempt = consecutiveFailures
+      if (fallbackToSmallSize) {
+        useFallbackSize = true
+      }
+      if (!isStarted || attempt > MAX_CONSECUTIVE_RETRIES) {
+        h = null
+      } else {
+        h = handler
+      }
+    }
+    if (h == null) {
+      notifyStatus(
+        CameraStatus.ERROR,
+        "Camera $cameraId V4L2 timeout (replug USB camera or tap Retry)",
+        activeSize,
+      )
+      return
+    }
+    val delayMs = attempt * 2000L
+    h.removeCallbacks(autoRetryRunnable)
+    h.postDelayed(autoRetryRunnable, delayMs)
+  }
+
   fun restartSession() {
     val canStart: Boolean
     synchronized(lock) {
+      consecutiveFailures = 0
+      useFallbackSize = false
       canStart = isStarted && attachedSurfaceTexture != null
     }
+    handler?.removeCallbacks(autoRetryRunnable)
     closeCameraResourcesOnly()
     if (canStart) {
       openIfReady()
@@ -172,7 +265,7 @@ class CameraSession(
       if (!isStarted || attachedSurfaceTexture == null || cameraDevice != null) return
       ensureBackgroundThread()
       camHandler = handler ?: return
-      targetSize = preferredSize
+      targetSize = if (useFallbackSize) FALLBACK_SIZE else preferredSize
     }
 
     camHandler.post {
@@ -184,7 +277,7 @@ class CameraSession(
         sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
         val chosen = chooseOptimalSize(characteristics, targetSize)
         activeSize = chosen
-        onStatusChanged(CameraStatus.OPENING, "Opening camera $cameraId...", chosen)
+        notifyStatus(CameraStatus.OPENING, "Opening camera $cameraId...", chosen)
         Log.i(TAG, "Opening cameraId=$cameraId at ${chosen.width}x${chosen.height} (sensorOrientation=$sensorOrientation)")
 
         cameraManager.openCamera(
@@ -206,42 +299,47 @@ class CameraSession(
             }
 
             override fun onDisconnected(camera: CameraDevice) {
-              Log.w(TAG, "Camera $cameraId disconnected")
+              Log.w(TAG, "Camera $cameraId disconnected (scheduling auto-recovery)")
               camera.close()
               synchronized(lock) {
                 if (cameraDevice === camera) cameraDevice = null
               }
-              onStatusChanged(CameraStatus.DISCONNECTED, "Camera $cameraId disconnected", activeSize)
+              closeCameraResourcesOnly()
+              notifyStatus(CameraStatus.DISCONNECTED, "Camera $cameraId USB reset — reconnecting...", activeSize)
+              scheduleAutoRetry(fallbackToSmallSize = false)
             }
 
             override fun onError(camera: CameraDevice, error: Int) {
-              Log.e(TAG, "Camera $cameraId error code=$error")
+              Log.e(TAG, "Camera $cameraId error code=$error (scheduling auto-recovery)")
               camera.close()
               synchronized(lock) {
                 if (cameraDevice === camera) cameraDevice = null
               }
+              closeCameraResourcesOnly()
               val msg = when (error) {
-                ERROR_CAMERA_IN_USE -> "Camera in use"
-                ERROR_MAX_CAMERAS_IN_USE -> "Max cameras in use (USB bandwidth or HAL limit)"
+                ERROR_CAMERA_IN_USE -> "Camera in use — retrying..."
+                ERROR_MAX_CAMERAS_IN_USE -> "USB bandwidth/HAL limit — trying 320×240..."
                 ERROR_CAMERA_DISABLED -> "Camera disabled by policy"
-                ERROR_CAMERA_DEVICE -> "Camera device error ($error)"
-                ERROR_CAMERA_SERVICE -> "Camera service error ($error)"
-                else -> "Camera error ($error)"
+                ERROR_CAMERA_DEVICE -> "Camera $cameraId V4L2 error ($error) — trying 320×240..."
+                ERROR_CAMERA_SERVICE -> "Camera service error ($error) — retrying..."
+                else -> "Camera error ($error) — retrying..."
               }
-              onStatusChanged(CameraStatus.ERROR, msg, activeSize)
+              notifyStatus(CameraStatus.ERROR, msg, activeSize)
+              scheduleAutoRetry(fallbackToSmallSize = true)
             }
           },
           camHandler,
         )
       } catch (e: CameraAccessException) {
         Log.e(TAG, "CameraAccessException opening $cameraId", e)
-        onStatusChanged(CameraStatus.ERROR, "Camera access error: ${e.message}", activeSize)
+        notifyStatus(CameraStatus.ERROR, "Camera access error — retrying...", activeSize)
+        scheduleAutoRetry(fallbackToSmallSize = true)
       } catch (e: SecurityException) {
         Log.e(TAG, "Missing CAMERA permission for $cameraId", e)
-        onStatusChanged(CameraStatus.ERROR, "Camera permission required", activeSize)
+        notifyStatus(CameraStatus.ERROR, "Camera permission required", activeSize)
       } catch (e: IllegalArgumentException) {
         Log.e(TAG, "Invalid cameraId $cameraId", e)
-        onStatusChanged(CameraStatus.ERROR, "Camera $cameraId unavailable", activeSize)
+        notifyStatus(CameraStatus.ERROR, "Camera $cameraId unavailable", activeSize)
       }
     }
   }
@@ -333,11 +431,13 @@ class CameraSession(
 
         override fun onConfigureFailed(session: CameraCaptureSession) {
           Log.e(TAG, "CaptureSession configure failed for camera $cameraId at ${size.width}x${size.height}")
-          onStatusChanged(
+          closeCameraResourcesOnly()
+          notifyStatus(
             CameraStatus.ERROR,
-            "Stream config failed (${size.width}x${size.height}). Try 640x480.",
+            "Stream timeout (${size.width}x${size.height}) — trying 320×240...",
             size,
           )
+          scheduleAutoRetry(fallbackToSmallSize = true)
         }
       }
 
@@ -360,7 +460,9 @@ class CameraSession(
       }
     } catch (e: Exception) {
       Log.e(TAG, "Failed creating capture session for $cameraId", e)
-      onStatusChanged(CameraStatus.ERROR, "Session error: ${e.message}", size)
+      closeCameraResourcesOnly()
+      notifyStatus(CameraStatus.ERROR, "V4L2 stream timeout — trying 320×240...", size)
+      scheduleAutoRetry(fallbackToSmallSize = true)
     }
   }
 
@@ -431,11 +533,16 @@ class CameraSession(
         camHandler,
       )
 
+      synchronized(lock) {
+        consecutiveFailures = 0
+      }
       Log.i(TAG, "Camera $cameraId streaming at ${activeSize.width}x${activeSize.height}")
-      onStatusChanged(CameraStatus.STREAMING, null, activeSize)
+      notifyStatus(CameraStatus.STREAMING, null, activeSize)
     } catch (e: Exception) {
       Log.e(TAG, "Failed starting repeating request on $cameraId", e)
-      onStatusChanged(CameraStatus.ERROR, "Capture error: ${e.message}", activeSize)
+      closeCameraResourcesOnly()
+      notifyStatus(CameraStatus.ERROR, "Capture error — retrying...", activeSize)
+      scheduleAutoRetry(fallbackToSmallSize = true)
     }
   }
 
@@ -484,7 +591,12 @@ class CameraSession(
 
   private fun selectBestFpsRange(ranges: Array<Range<Int>>?): Range<Int>? {
     if (ranges.isNullOrEmpty()) return null
-    return ranges.maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
+    return if (preferLowFps) {
+      // Cooler thermal profile: prefer the lowest upper-bound FPS range (e.g., 15fps)
+      ranges.minWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
+    } else {
+      ranges.maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
+    }
   }
 
   private fun chooseOptimalSize(characteristics: CameraCharacteristics, preferred: Size): Size {

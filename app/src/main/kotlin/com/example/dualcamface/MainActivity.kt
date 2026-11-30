@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
             uiState = uiState,
             onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
             onSelectResolution = viewModel::selectResolution,
+            onToggleIrEcoMode = viewModel::toggleIrEcoMode,
             onToggleRequireIrLiveness = viewModel::toggleRequireIrLiveness,
             onSwapRoles = viewModel::swapCameraRoles,
             onToggleLandmarks = viewModel::toggleLandmarks,

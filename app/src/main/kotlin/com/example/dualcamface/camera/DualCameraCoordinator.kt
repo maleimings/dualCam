@@ -20,6 +20,7 @@ data class DiscoveredCamera(
 class CameraDiscovery(
   context: Context,
   private val onCamerasChanged: (List<DiscoveredCamera>) -> Unit,
+  private val onCameraAvailableId: (String) -> Unit = {},
 ) {
   companion object {
     private const val TAG = "CameraDiscovery"
@@ -35,6 +36,7 @@ class CameraDiscovery(
     override fun onCameraAvailable(cameraId: String) {
       Log.d(TAG, "Camera available: $cameraId")
       refresh()
+      onCameraAvailableId(cameraId)
     }
 
     override fun onCameraUnavailable(cameraId: String) {

@@ -2,6 +2,8 @@ package com.example.dualcamface.ui
 
 import android.app.Application
 import android.graphics.SurfaceTexture
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
@@ -67,6 +69,8 @@ data class DualCamUiState(
   ),
   val discoveredCount: Int = 0,
   val resolutionPreset: ResolutionPreset = ResolutionPreset.VGA,
+  val irEcoMode: Boolean = true,
+  val irSleeping: Boolean = false,
   val requireIrLiveness: Boolean = true,
   val matchThreshold: Float = 0.42f,
   val showLandmarks: Boolean = true,
@@ -90,11 +94,14 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
     private const val TAG = "DualCamViewModel"
     private const val MAX_SLOTS = 2
     private const val DRAFT_STALENESS_MS = 2500L
+    private const val IR_ECO_IDLE_SLEEP_MS = 5000L
+    private val IR_ECO_SIZE = Size(320, 240)
   }
 
   private val rknnPipeline = RknnFacePipeline(application)
   private val faceDatabase = FaceDatabase(application)
   private val initExecutor = Executors.newSingleThreadExecutor()
+  private val mainHandler = Handler(Looper.getMainLooper())
 
   private val _uiState = MutableStateFlow(
     DualCamUiState(enrolledProfiles = faceDatabase.listProfiles()),
@@ -112,10 +119,24 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
   private var autoRoleCalibrated = false
   private val slotChromaSamples = FloatArray(MAX_SLOTS) { -1f }
   private var isResumed = false
+  @Volatile
+  private var lastRgbFaceSeenMs = 0L
 
-  private val discovery = CameraDiscovery(application) { discovered ->
-    handleDiscoveredCameras(discovered)
+  private val irSleepRunnable = Runnable {
+    maybePutIrCameraToSleep()
   }
+
+  private val discovery = CameraDiscovery(
+    context = application,
+    onCamerasChanged = { discovered -> handleDiscoveredCameras(discovered) },
+    onCameraAvailableId = { availableId ->
+      for (i in 0 until MAX_SLOTS) {
+        if (boundCameraIds[i] == availableId) {
+          sessions[i]?.onCameraBecameAvailable()
+        }
+      }
+    },
+  )
 
   init {
     initExecutor.execute {
@@ -168,7 +189,28 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
   fun selectResolution(preset: ResolutionPreset) {
     if (_uiState.value.resolutionPreset == preset) return
     _uiState.update { it.copy(resolutionPreset = preset) }
-    sessions.forEach { it?.setPreferredSize(preset.size) }
+    applySessionThermalConfig()
+  }
+
+  fun toggleIrEcoMode() {
+    val nextEco = !_uiState.value.irEcoMode
+    _uiState.update {
+      it.copy(
+        irEcoMode = nextEco,
+        toastMessage = if (nextEco) {
+          "IR Eco ON: IR sleeps when idle & uses 320×240 to stay cool"
+        } else {
+          "IR Always On: continuous dual-camera streaming"
+        },
+      )
+    }
+    applySessionThermalConfig()
+    if (!nextEco) {
+      mainHandler.removeCallbacks(irSleepRunnable)
+      wakeIrCameraIfNeeded()
+    } else {
+      scheduleIrSleepCheck(IR_ECO_IDLE_SLEEP_MS)
+    }
   }
 
   fun toggleRequireIrLiveness() {
@@ -179,6 +221,7 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
     autoRoleCalibrated = true
     latestIrSnapshot.set(null)
     latestEnrollmentDraft.set(null)
+    mainHandler.removeCallbacks(irSleepRunnable)
     _uiState.update { state ->
       val swapped = state.slots.map { slot ->
         val nextRole = if (slot.role == CameraRole.IR) CameraRole.RGB else CameraRole.IR
@@ -186,9 +229,14 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
       }
       state.copy(
         slots = swapped,
+        irSleeping = false,
         canEnrollNow = false,
         toastMessage = "Swapped IR / RGB camera roles",
       )
+    }
+    applySessionThermalConfig()
+    if (isResumed && _uiState.value.hasCameraPermission) {
+      startAllSessions()
     }
   }
 
@@ -319,6 +367,8 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
         autoRoleCalibrated = false
         slotChromaSamples[slotIndex] = -1f
         bindSlotToCamera(slotIndex, cam)
+      } else if (sessions[slotIndex]?.isInErrorOrDisconnected() == true) {
+        sessions[slotIndex]?.onCameraBecameAvailable()
       }
     }
   }
@@ -358,7 +408,8 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
       },
     )
 
-    session.setPreferredSize(_uiState.value.resolutionPreset.size)
+    session.setPreferredSize(preferredSizeForSlot(slotIndex))
+    session.setPreferLowFps(_uiState.value.irEcoMode)
     sessions[slotIndex] = session
 
     updateSlotState(slotIndex) {
@@ -443,6 +494,19 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
         nmsThreshold = 0.40f,
       )
 
+      // On-demand IR wakeup in Thermal Eco Mode: wake IR only when a face is present in RGB!
+      if (state.irEcoMode && autoRoleCalibrated) {
+        if (detOut.detections.isNotEmpty()) {
+          lastRgbFaceSeenMs = nowMs
+          if (state.irSleeping) {
+            mainHandler.post { wakeIrCameraIfNeeded() }
+          }
+          scheduleIrSleepCheck(IR_ECO_IDLE_SLEEP_MS)
+        } else if (!state.irSleeping && (nowMs - lastRgbFaceSeenMs) > IR_ECO_IDLE_SLEEP_MS) {
+          scheduleIrSleepCheck(100L)
+        }
+      }
+
       val irSnapshot = latestIrSnapshot.get()
       val invW = 1f / frame.width.toFloat()
       val invH = 1f / frame.height.toFloat()
@@ -461,7 +525,15 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
           bottom = d.box.bottom * invH,
           score = d.score,
         )
-        val liveness = IrLivenessVerifier.verify(normRgb, irSnapshot, nowMs)
+        val liveness = if (state.irEcoMode && state.irSleeping) {
+          com.example.dualcamface.recognition.LivenessDecision(
+            status = LivenessStatus.CHECKING,
+            score = 0f,
+            reason = "Waking IR camera...",
+          )
+        } else {
+          IrLivenessVerifier.verify(normRgb, irSnapshot, nowMs)
+        }
         val allowRecognition = !requireIr || liveness.status == LivenessStatus.LIVE
 
         var matchedName: String? = null
@@ -535,22 +607,29 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
     val s0 = slotChromaSamples[0]
     val s1 = slotChromaSamples[1]
 
-    // If only 1 camera is currently connected, assign its true role immediately from chroma saturation
-    if (_uiState.value.discoveredCount == 1 && slotIndex == 0 && s0 >= 0f) {
-      val detectedRole = if (s0 > 2.5f) CameraRole.RGB else CameraRole.IR
-      if (_uiState.value.slots[0].role != detectedRole) {
-        Log.i(TAG, "Single-camera auto-role: Slot 0 -> $detectedRole (sat=$s0)")
+    // If only one slot has reported frames so far and it clearly has strong color (RGB) or pure monochrome (IR),
+    // assign its role right away instead of waiting indefinitely if the second camera is slow or offline.
+    val otherIdx = if (slotIndex == 0) 1 else 0
+    if (slotChromaSamples[otherIdx] < 0f && saturation >= 0f) {
+      val detectedRole = when {
+        saturation > 5.0f -> CameraRole.RGB
+        saturation < 1.2f -> CameraRole.IR
+        else -> null
+      }
+      if (detectedRole != null && _uiState.value.slots[slotIndex].role != detectedRole) {
+        Log.i(TAG, "Early auto-role: Slot $slotIndex -> $detectedRole (sat=$saturation)")
         _uiState.update { state ->
           state.copy(
             slots = state.slots.mapIndexed { idx, slot ->
               slot.copy(
-                role = if (idx == 0) detectedRole else if (detectedRole == CameraRole.RGB) CameraRole.IR else CameraRole.RGB,
+                role = if (idx == slotIndex) detectedRole else if (detectedRole == CameraRole.RGB) CameraRole.IR else CameraRole.RGB,
               )
             },
           )
         }
+        mainHandler.post { applySessionThermalConfig() }
       }
-      return
+      if (_uiState.value.discoveredCount <= 1) return
     }
 
     if (s0 < 0f || s1 < 0f) return
@@ -566,6 +645,10 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
           },
         )
       }
+      mainHandler.post {
+        applySessionThermalConfig()
+        if (_uiState.value.irEcoMode) scheduleIrSleepCheck(IR_ECO_IDLE_SLEEP_MS)
+      }
     } else if (s1 > s0 * 1.4f && (s1 - s0) > 1.0f) {
       autoRoleCalibrated = true
       Log.i(TAG, "Auto-detected Slot 0 as IR (sat=$s0) and Slot 1 as RGB (sat=$s1)")
@@ -576,7 +659,85 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
           },
         )
       }
+      mainHandler.post {
+        applySessionThermalConfig()
+        if (_uiState.value.irEcoMode) scheduleIrSleepCheck(IR_ECO_IDLE_SLEEP_MS)
+      }
     }
+  }
+
+  private fun preferredSizeForSlot(slotIndex: Int): Size {
+    val state = _uiState.value
+    val role = state.slots.getOrNull(slotIndex)?.role
+    return if (state.irEcoMode && role == CameraRole.IR) {
+      IR_ECO_SIZE
+    } else {
+      state.resolutionPreset.size
+    }
+  }
+
+  private fun applySessionThermalConfig() {
+    val eco = _uiState.value.irEcoMode
+    for (i in 0 until MAX_SLOTS) {
+      val s = sessions[i] ?: continue
+      s.setPreferLowFps(eco)
+      s.setPreferredSize(preferredSizeForSlot(i))
+    }
+  }
+
+  private fun irSlotIndex(): Int {
+    return _uiState.value.slots.indexOfFirst { it.role == CameraRole.IR }
+  }
+
+  private fun scheduleIrSleepCheck(delayMs: Long) {
+    mainHandler.removeCallbacks(irSleepRunnable)
+    mainHandler.postDelayed(irSleepRunnable, delayMs)
+  }
+
+  private fun maybePutIrCameraToSleep() {
+    val state = _uiState.value
+    if (!state.irEcoMode || !autoRoleCalibrated || !isResumed) return
+    val now = SystemClock.elapsedRealtime()
+    if ((now - lastRgbFaceSeenMs) < IR_ECO_IDLE_SLEEP_MS) {
+      scheduleIrSleepCheck(IR_ECO_IDLE_SLEEP_MS - (now - lastRgbFaceSeenMs))
+      return
+    }
+    val irIdx = irSlotIndex()
+    if (irIdx !in 0 until MAX_SLOTS) return
+    val irSession = sessions[irIdx] ?: return
+    if (state.irSleeping) return
+
+    Log.i(TAG, "IR Eco Mode: putting IR camera (slot $irIdx) to sleep to keep hardware cool")
+    irSession.stop()
+    latestIrSnapshot.set(null)
+    _uiState.update { prev ->
+      val updated = prev.slots.toMutableList()
+      if (irIdx in updated.indices) {
+        updated[irIdx] = updated[irIdx].copy(
+          status = CameraStatus.IDLE,
+          statusMessage = "IR Standby (Eco — auto-wakes on face)",
+          previewFps = 0f,
+          detectionTimeMs = 0L,
+          faces = emptyList(),
+        )
+      }
+      prev.copy(slots = updated, irSleeping = true)
+    }
+  }
+
+  private fun wakeIrCameraIfNeeded() {
+    if (!isResumed || !_uiState.value.hasCameraPermission) return
+    val irIdx = irSlotIndex()
+    if (irIdx !in 0 until MAX_SLOTS) return
+    val irSession = sessions[irIdx] ?: return
+    if (!_uiState.value.irSleeping && irSession.isStreamingOrOpening()) return
+
+    Log.i(TAG, "IR Eco Mode: waking IR camera (slot $irIdx) for face liveness verification")
+    _uiState.update { it.copy(irSleeping = false) }
+    irSession.setPreferredSize(preferredSizeForSlot(irIdx))
+    irSession.setPreferLowFps(_uiState.value.irEcoMode)
+    surfaces[irIdx]?.let { irSession.attachSurface(it) }
+    irSession.start()
   }
 
   private fun teardownSlot(slotIndex: Int) {
@@ -594,6 +755,8 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
   }
 
   private fun stopAllSessions() {
+    mainHandler.removeCallbacks(irSleepRunnable)
+    _uiState.update { it.copy(irSleeping = false) }
     for (slotIndex in 0 until MAX_SLOTS) {
       sessions[slotIndex]?.stop()
     }
@@ -613,6 +776,7 @@ class DualCamViewModel(application: Application) : AndroidViewModel(application)
   }
 
   override fun onCleared() {
+    mainHandler.removeCallbacks(irSleepRunnable)
     discovery.stopListening()
     for (i in 0 until MAX_SLOTS) {
       teardownSlot(i)
